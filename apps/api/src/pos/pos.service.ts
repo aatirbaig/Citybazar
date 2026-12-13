@@ -192,13 +192,19 @@ export class PosService {
       if (priceIncludesTax === null) priceIncludesTax = p.price_includes_tax;
       else if (priceIncludesTax !== p.price_includes_tax) throw badRequest('MIXED_TAX_MODE', 'Tax-inclusive and tax-exclusive products cannot be mixed on one invoice');
       const masterUnit = b.channel === 'B2B' && p.wholesale_price ? p.wholesale_price : p.retail_price;
-      const unitPrice = origin === 'OFFLINE_SYNC' && l.unitPrice != null ? l.unitPrice : d(masterUnit).mul(factor).toFixed(2);
+      const qtyBase = toBaseQty(p.units, uomCode!, l.quantity);
+      // Sub-units (e.g. grams of a per-kg item) are billed in the base unit so price precision is never lost.
+      const billInBase = factor.lt(1);
+      const billUom = billInBase ? p.base_uom : uomCode!;
+      const billQty = billInBase ? qtyBase.toFixed(3) : l.quantity;
+      const billFactor = billInBase ? d(1) : factor;
+      const unitPrice = origin === 'OFFLINE_SYNC' && l.unitPrice != null ? l.unitPrice : d(masterUnit).mul(billFactor).toFixed(2);
       lineInputs.push({
-        lineNo: i + 1, productId: p.id, description: p.name, quantity: l.quantity, unitPrice,
-        mrp: p.mrp ? d(p.mrp).mul(factor).toFixed(2) : null, gstRatePercent: p.gst_rate, cessRatePercent: p.cess_rate, hsnCode: p.hsn_code,
+        lineNo: i + 1, productId: p.id, description: p.name, quantity: billQty, unitPrice,
+        mrp: p.mrp ? d(p.mrp).mul(billFactor).toFixed(2) : null, gstRatePercent: p.gst_rate, cessRatePercent: p.cess_rate, hsnCode: p.hsn_code,
         discount: l.discount as BillLineInput['discount'],
       });
-      resolved.push({ productId: p.id, uomCode: uomCode!, qtyBase: toBaseQty(p.units, uomCode!, l.quantity).toFixed(3), isBatch: p.is_batch_tracked });
+      resolved.push({ productId: p.id, uomCode: billUom, qtyBase: qtyBase.toFixed(3), isBatch: p.is_batch_tracked });
     }
     const bill = computeBill(lineInputs, {
       priceIncludesTax: priceIncludesTax ?? true, interState, roundToRupee: settings.roundToRupee ?? true,
