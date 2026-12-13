@@ -56,13 +56,22 @@ export class LedgerService {
       let balanceAfter: string;
       try {
         await db.query('SAVEPOINT leg');
-        const r = await db.query(
-          `INSERT INTO stock_balances (org_id, location_id, storage_location_id, product_id, batch_id, status, quantity)
-           VALUES ($1,$2,$3,$4,$5,$6,$7)
-           ON CONFLICT (location_id, storage_location_id, batch_id, status)
-           DO UPDATE SET quantity = stock_balances.quantity + EXCLUDED.quantity, updated_at = now()
-           RETURNING quantity`,
-          [h.orgId, leg.locationId, leg.storageLocationId, leg.productId, leg.batchId, leg.status, leg.qtyDelta]);
+        // Decrements are plain UPDATEs (CHECK quantity >= 0 rejects overdraws atomically);
+        // a missing row means there is no stock at all. Increments upsert.
+        const r = d(leg.qtyDelta).lt(0)
+          ? await db.query(
+            `UPDATE stock_balances SET quantity = quantity + $5, updated_at = now()
+              WHERE location_id = $1 AND storage_location_id = $2 AND batch_id = $3 AND status = $4 AND product_id = $6
+              RETURNING quantity`,
+            [leg.locationId, leg.storageLocationId, leg.batchId, leg.status, leg.qtyDelta, leg.productId])
+          : await db.query(
+            `INSERT INTO stock_balances (org_id, location_id, storage_location_id, product_id, batch_id, status, quantity)
+             VALUES ($1,$2,$3,$4,$5,$6,$7)
+             ON CONFLICT (location_id, storage_location_id, batch_id, status)
+             DO UPDATE SET quantity = stock_balances.quantity + EXCLUDED.quantity, updated_at = now()
+             RETURNING quantity`,
+            [h.orgId, leg.locationId, leg.storageLocationId, leg.productId, leg.batchId, leg.status, leg.qtyDelta]);
+        if (!r.rowCount) throw Object.assign(new Error('no stock row'), { code: '23514', constraint: 'stock_balances_quantity_check' });
         await db.query('RELEASE SAVEPOINT leg');
         balanceAfter = r.rows[0].quantity;
       } catch (e) {

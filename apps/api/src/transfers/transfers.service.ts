@@ -218,6 +218,7 @@ export class TransfersService {
 
       const rec = reconcileTransfer(counts);
       const discrepancies = [];
+      const shortItems = new Set<string>();
       for (const line of rec.lines) {
         const kinds: Array<[string, typeof line.shortageQty, typeof line.shortageValue]> = [];
         if (line.shortageQty.gt(0)) kinds.push(['TRANSFER_SHORTAGE', line.shortageQty, line.shortageValue]);
@@ -230,19 +231,24 @@ export class TransfersService {
              VALUES ($1,$2,$3,'TRANSFER',$4,$5,$6,$7,$8,$9) RETURNING id`,
             [ctx.orgId, no, kind, id, line.transferItemId, line.productId, line.batchId, q.toFixed(3), value.toFixed(2)]);
           discrepancies.push({ id: r.rows[0].id, discrepancyNo: no, kind, quantity: q.toFixed(3), value: value.toFixed(2) });
-          if (kind === 'TRANSFER_SHORTAGE') {
-            const p = await getProduct(db, line.productId);
-            const item = (await db.query('SELECT ti.uom_code FROM transfer_lines tl JOIN transfer_items ti ON ti.id = tl.transfer_item_id WHERE tl.id = $1', [line.transferItemId])).rows[0];
-            const shown = `${fromBaseQty(p.units, item.uom_code, q).toString()} ${item.uom_code}`;
-            await db.query(
-              `INSERT INTO tasks (org_id, kind, title, ref_type, ref_id, assigned_role) VALUES ($1,'INVESTIGATION',$2,'DISCREPANCY',$3,'STORE_MANAGER')`,
-              [ctx.orgId, `Investigate ${shown} of ${p.name} missing on ${t.transfer_no} (trip ${disp.trip_no})`, r.rows[0].id]);
-            await this.notify.create(db, ctx.orgId, { permission: 'discrepancy.resolve', severity: 'CRITICAL',
-              title: `Shortage on ${t.transfer_no}: ${shown} of ${p.name}`,
-              body: `Dispatched ${fromBaseQty(p.units, item.uom_code, d(byId.get(line.transferItemId)!.dispatched_qty_base))} ${item.uom_code}, received ${fromBaseQty(p.units, item.uom_code, line.receivedQty)} ${item.uom_code}. Value at cost ₹${value.toFixed(2)}. Trip ${disp.trip_no}.`,
-              refType: 'DISCREPANCY', refId: r.rows[0].id });
-          }
+          if (kind === 'TRANSFER_SHORTAGE') shortItems.add(byId.get(line.transferItemId)!.transfer_item_id);
         }
+      }
+      // One investigation task and one alert per product line, expressed in the unit the transfer was raised in.
+      for (const itemId of shortItems) {
+        const item = (await db.query('SELECT * FROM transfer_items WHERE id = $1', [itemId])).rows[0];
+        const p = await getProduct(db, item.product_id);
+        const itemLines = rec.lines.filter((l) => byId.get(l.transferItemId)!.transfer_item_id === itemId);
+        const sum = (f: (l: typeof itemLines[number]) => any) => itemLines.reduce((a, l) => a.add(f(l)), d(0));
+        const [sent, got, short, value] = [sum((l) => l.dispatchedQty), sum((l) => l.receivedQty), sum((l) => l.shortageQty), sum((l) => l.shortageValue)];
+        const u = (x: ReturnType<typeof d>) => `${fromBaseQty(p.units, item.uom_code, x).toString()} ${item.uom_code}`;
+        await db.query(
+          `INSERT INTO tasks (org_id, kind, title, ref_type, ref_id, assigned_role) VALUES ($1,'INVESTIGATION',$2,'TRANSFER',$3,'STORE_MANAGER')`,
+          [ctx.orgId, `Investigate ${u(short)} of ${p.name} missing on ${t.transfer_no} (trip ${disp.trip_no})`, id]);
+        await this.notify.create(db, ctx.orgId, { permission: 'discrepancy.resolve', severity: 'CRITICAL',
+          title: `Shortage on ${t.transfer_no}: ${u(short)} of ${p.name}`,
+          body: `Dispatched ${u(sent)}, received ${u(got)}. Value at verified cost ₹${money(value).toFixed(2)}. Trip ${disp.trip_no}.`,
+          refType: 'TRANSFER', refId: id });
       }
       const status = rec.isMatched ? 'RECEIVED' : 'DISCREPANCY';
       await db.query('UPDATE transfer_orders SET status = $2, version = version + 1 WHERE id = $1', [id, status]);
@@ -311,8 +317,8 @@ export class TransfersService {
       await db.query(
         `UPDATE discrepancies SET status = 'RESOLVED', resolution = $2, resolution_notes = $3, evidence = evidence || $4::jsonb, resolved_by = $5, resolved_at = now() WHERE id = $1`,
         [ds.id, b.resolution, b.notes, JSON.stringify(b.evidence), ctx.userId]);
-      await db.query(`UPDATE tasks SET status = 'DONE' WHERE ref_type = 'DISCREPANCY' AND ref_id = $1 AND status <> 'DONE'`, [ds.id]);
       const open = await db.query(`SELECT count(*)::int AS n FROM discrepancies WHERE ref_type = 'TRANSFER' AND ref_id = $1 AND status <> 'RESOLVED'`, [t.id]);
+      if (!open.rows[0].n) await db.query(`UPDATE tasks SET status = 'DONE' WHERE ref_type = 'TRANSFER' AND ref_id = $1 AND status <> 'DONE'`, [t.id]);
       if (!open.rows[0].n && t.status === 'DISCREPANCY') await db.query(`UPDATE transfer_orders SET status = 'RECEIVED', version = version + 1 WHERE id = $1`, [t.id]);
       await this.audit.record(db, { orgId: ctx.orgId, actorId: ctx.userId, action: 'discrepancy.resolve', entityType: 'discrepancy', entityId: ds.id,
         data: { resolution: b.resolution, notes: b.notes, evidence: b.evidence, value: ds.value, transferNo: t.transfer_no } });
