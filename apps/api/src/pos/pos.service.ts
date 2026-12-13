@@ -448,6 +448,16 @@ export class PosService {
     });
   }
 
+  terminals(ctx: AuthContext) {
+    return this.db.tx(ctx.orgId, async (db) => {
+      const r = await db.query(
+        `SELECT d.id, d.code, d.name, d.location_id, l.code AS location_code, l.type AS location_type,
+                (SELECT row_to_json(s) FROM (SELECT id, cashier_id, opened_at, opening_cash FROM cashier_shifts WHERE terminal_id = d.id AND status = 'OPEN') s) AS open_shift
+           FROM devices d JOIN locations l ON l.id = d.location_id WHERE d.kind = 'POS_TERMINAL' AND d.is_active ORDER BY l.code, d.code`);
+      return r.rows.filter((t) => ctx.has('pos.bill', t.location_id));
+    });
+  }
+
   /** Catalogue snapshot for offline POS: products, units, barcodes, prices and tax for a terminal. */
   catalog(ctx: AuthContext, terminalId: string) {
     return this.db.tx(ctx.orgId, async (db) => {

@@ -10,3 +10,4 @@ coverage
 *.log
 .turbo
 apps/pos/perf-results.json
+next-env.d.ts
