@@ -1,0 +1,11 @@
+node_modules
+dist
+.next
+coverage
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.env
+.env.local
+*.log
+.turbo
