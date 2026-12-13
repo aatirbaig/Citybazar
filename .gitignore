@@ -9,3 +9,4 @@ coverage
 .env.local
 *.log
 .turbo
+apps/pos/perf-results.json
